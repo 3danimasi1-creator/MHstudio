@@ -1,0 +1,8 @@
+{
+  "name": "MHstudio",
+  "description": "Pemutar musik dark premium untuk Android APK dan web dengan sumber YouTube dan musik lokal offline.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
