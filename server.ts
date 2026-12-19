@@ -1,10 +1,158 @@
 import dotenv from 'dotenv';
 import express from 'express';
 import fs from 'fs';
+import { Readable } from 'node:stream';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import {
+  assertPublicDnsResolution,
+  isAllowedAudioContentType,
+  isValidAudiusId,
+  validatePublicHttpUrl,
+} from './server/urlSafety.ts';
 
 dotenv.config();
+
+const MAX_OFFLINE_BYTES = 30 * 1024 * 1024; // 30 MB per track
+const MAX_REDIRECTS = 3;
+
+function formatDurationSeconds(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '0:00';
+  const total = Math.floor(seconds);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+async function fetchSafePublicAudio(
+  rawUrl: string,
+  headers: Record<string, string>,
+  timeoutMs = 15000
+): Promise<{ response: Response; finalUrl: URL }> {
+  let currentUrl = validatePublicHttpUrl(rawUrl);
+  if (!currentUrl) {
+    throw new Error('URL audio tidak valid atau mengarah ke jaringan lokal.');
+  }
+
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    await assertPublicDnsResolution(currentUrl.hostname);
+    const response = await fetchWithTimeout(
+      currentUrl.toString(),
+      {
+        headers,
+        redirect: 'manual',
+      },
+      timeoutMs
+    );
+
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get('location');
+      if (!location) {
+        throw new Error('Redirect audio tidak valid.');
+      }
+      const nextUrl = validatePublicHttpUrl(new URL(location, currentUrl).toString());
+      if (!nextUrl) {
+        throw new Error('Redirect audio diarahkan ke alamat tidak diizinkan.');
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+
+    return { response, finalUrl: currentUrl };
+  }
+
+  throw new Error('Terlalu banyak redirect saat memuat audio.');
+}
+
+async function sendUpstreamAudioResponse(
+  req: express.Request,
+  res: express.Response,
+  upstream: Response,
+  finalPathname: string,
+  isDownload: boolean
+): Promise<void> {
+  if (!upstream.ok && upstream.status !== 206) {
+    res.status(upstream.status === 404 ? 404 : 502).json({
+      error: 'Sumber audio sedang tidak tersedia atau tidak ditemukan.',
+    });
+    return;
+  }
+
+  const contentType = upstream.headers.get('content-type');
+  if (!isAllowedAudioContentType(contentType, finalPathname)) {
+    upstream.body?.cancel().catch(() => {});
+    res.status(415).json({ error: 'Tautan tidak mengarah ke file audio yang didukung.' });
+    return;
+  }
+
+  const rawLength = Number.parseInt(upstream.headers.get('content-length') || '', 10);
+  if (isDownload && Number.isFinite(rawLength) && rawLength > MAX_OFFLINE_BYTES) {
+    upstream.body?.cancel().catch(() => {});
+    res.status(413).json({ error: 'Ukuran file audio melebihi batas simpan offline (30 MB).' });
+    return;
+  }
+
+  if (!upstream.body) {
+    res.status(502).json({ error: 'Respons audio kosong.' });
+    return;
+  }
+
+  const safeContentType = (contentType || 'audio/mpeg').split(';')[0].trim();
+
+  if (isDownload) {
+    const reader = upstream.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > MAX_OFFLINE_BYTES) {
+            await reader.cancel().catch(() => {});
+            res.status(413).json({ error: 'Ukuran file audio melebihi batas simpan offline (30 MB).' });
+            return;
+          }
+          chunks.push(value);
+        }
+      }
+    } catch {
+      res.status(502).json({ error: 'Gagal mengunduh audio untuk disimpan offline.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', safeContentType);
+    res.setHeader('Content-Length', String(totalBytes));
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.status(200).send(Buffer.concat(chunks.map((c) => Buffer.from(c))));
+    return;
+  }
+
+  res.status(upstream.status === 206 ? 206 : 200);
+  res.setHeader('Content-Type', safeContentType);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Accept-Ranges', upstream.headers.get('accept-ranges') || 'bytes');
+  const contentRange = upstream.headers.get('content-range');
+  if (contentRange) res.setHeader('Content-Range', contentRange);
+  if (Number.isFinite(rawLength) && rawLength >= 0) res.setHeader('Content-Length', String(rawLength));
+
+  const nodeStream = Readable.fromWeb(upstream.body as unknown as import('node:stream/web').ReadableStream);
+  req.on('close', () => {
+    nodeStream.destroy();
+  });
+  nodeStream.on('error', () => {
+    if (!res.headersSent) res.status(502).end();
+    else res.end();
+  });
+  nodeStream.pipe(res);
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -252,6 +400,134 @@ async function startServer() {
       res.json({ items, source: 'youtube-public' });
     } catch {
       res.status(502).json({ error: 'Tidak dapat memuat hasil pencarian YouTube saat ini.' });
+    }
+  });
+
+  app.use('/api/open-audio', (req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Range');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
+  app.get('/api/open-audio/search', async (req, res) => {
+    const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    if (!rawQuery || rawQuery.length < 2) {
+      res.status(400).json({ error: 'Masukkan minimal 2 karakter kata kunci pencarian.' });
+      return;
+    }
+    const query = rawQuery.slice(0, 120);
+
+    try {
+      const apiUrl = new URL('https://api.audius.co/v1/tracks/search');
+      apiUrl.searchParams.set('query', query);
+      apiUrl.searchParams.set('limit', '24');
+      apiUrl.searchParams.set('only_downloadable', 'true');
+      apiUrl.searchParams.set('app_name', 'sona');
+
+      const response = await fetchWithTimeout(apiUrl.toString(), {
+        headers: { Accept: 'application/json' },
+      });
+      if (!response.ok) {
+        res.status(502).json({ error: 'Katalog musik terbuka sedang tidak tersedia.' });
+        return;
+      }
+
+      const payload: any = await response.json();
+      const items = (Array.isArray(payload?.data) ? payload.data : [])
+        .filter((t: any) => {
+          const id = typeof t?.id === 'string' ? t.id : '';
+          const duration = Number(t?.duration) || 0;
+          const allowDownload = Boolean(t?.access?.download || t?.is_downloadable);
+          return (
+            isValidAudiusId(id) &&
+            t?.is_streamable !== false &&
+            allowDownload &&
+            duration > 0 &&
+            duration <= 900
+          );
+        })
+        .slice(0, 16)
+        .map((t: any) => {
+          const duration = Number(t.duration) || 0;
+          const rawArt =
+            (typeof t?.artwork?.['480x480'] === 'string' && t.artwork['480x480']) ||
+            (typeof t?.artwork?.['150x150'] === 'string' && t.artwork['150x150']) ||
+            '';
+          return {
+            id: String(t.id),
+            title: String(t.title || 'Tanpa Judul').slice(0, 180),
+            artist: String(t?.user?.name || 'Kreator Audius').slice(0, 120),
+            duration,
+            durationText: formatDurationSeconds(duration),
+            artworkUrl: rawArt.startsWith('https://') ? rawArt : undefined,
+            provider: 'audius' as const,
+            allowOffline: true,
+          };
+        });
+
+      res.json({ items, source: 'audius' });
+    } catch {
+      res.status(502).json({ error: 'Gagal memuat hasil dari katalog musik terbuka.' });
+    }
+  });
+
+  app.get('/api/open-audio/audius/:trackId/stream', async (req, res) => {
+    const trackId = typeof req.params.trackId === 'string' ? req.params.trackId.trim() : '';
+    if (!isValidAudiusId(trackId)) {
+      res.status(400).json({ error: 'ID trek audio terbuka tidak valid.' });
+      return;
+    }
+
+    const isDownload = req.query.download === '1';
+    const headers: Record<string, string> = {};
+    if (!isDownload && typeof req.headers.range === 'string') {
+      headers.Range = req.headers.range;
+    }
+
+    try {
+      const upstreamUrl = `https://api.audius.co/v1/tracks/${encodeURIComponent(trackId)}/stream?app_name=sona`;
+      const { response, finalUrl } = await fetchSafePublicAudio(
+        upstreamUrl,
+        headers,
+        isDownload ? 30000 : 12000
+      );
+      await sendUpstreamAudioResponse(req, res, response, finalUrl.pathname, isDownload);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal memuat aliran audio.';
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  app.get('/api/open-audio/proxy-url', async (req, res) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    const parsed = validatePublicHttpUrl(rawUrl);
+    if (!parsed) {
+      res.status(400).json({ error: 'Masukkan tautan HTTP/HTTPS audio publik yang valid.' });
+      return;
+    }
+
+    const isDownload = req.query.download === '1';
+    const headers: Record<string, string> = {};
+    if (!isDownload && typeof req.headers.range === 'string') {
+      headers.Range = req.headers.range;
+    }
+
+    try {
+      const { response, finalUrl } = await fetchSafePublicAudio(
+        parsed.toString(),
+        headers,
+        isDownload ? 30000 : 12000
+      );
+      await sendUpstreamAudioResponse(req, res, response, finalUrl.pathname, isDownload);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal mengambil file audio dari tautan tersebut.';
+      res.status(400).json({ error: msg });
     }
   });
 

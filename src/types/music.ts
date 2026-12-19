@@ -1,4 +1,4 @@
-export type TrackSource = 'youtube' | 'local';
+export type TrackSource = 'youtube' | 'local' | 'open';
 
 export type ActiveTab = 'home' | 'search' | 'library' | 'settings';
 
@@ -12,6 +12,12 @@ export interface Track {
   duration: number; // seconds, 0 if unknown/live
   source: TrackSource;
   youtubeId?: string;
+  audiusId?: string;
+  streamUrl?: string;
+  providerLabel?: string;
+  allowOffline?: boolean;
+  offlineCached?: boolean;
+  savedOfflineAt?: number;
   artworkUrl?: string;
   fileName?: string;
   fileSize?: number;
@@ -38,6 +44,17 @@ export interface YouTubeSearchItem {
   duration: number;
   durationText: string;
   thumbnailUrl: string;
+}
+
+export interface OpenAudioSearchItem {
+  id: string;
+  title: string;
+  artist: string;
+  duration: number;
+  durationText: string;
+  artworkUrl?: string;
+  provider: 'audius';
+  allowOffline: boolean;
 }
 
 export interface EqPreset {

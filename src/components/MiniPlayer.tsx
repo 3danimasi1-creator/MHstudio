@@ -1,6 +1,7 @@
 import React from 'react';
 import { Pause, Play, SkipBack, SkipForward, Volume2, VolumeX, Maximize2 } from 'lucide-react';
 import type { Track } from '../types/music';
+import { getTrackSourceLabel } from '../lib/openAudio';
 import { formatTime } from '../lib/youtube';
 import { ArtworkImage } from './ArtworkImage';
 
@@ -62,7 +63,7 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({
           <div className="min-w-0">
             <div className="truncate text-sm font-medium text-[#F4F3EF]">{track.title}</div>
             <div className="truncate text-xs text-[#9A9891]">
-              {track.artist} · {track.source === 'youtube' ? 'YouTube' : 'Lokal'}
+              {track.artist} · {getTrackSourceLabel(track)}
             </div>
           </div>
         </button>

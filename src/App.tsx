@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  CheckCircle2,
   Download,
   FolderPlus,
+  Globe,
   Heart,
   Home,
   Library,
@@ -32,6 +34,7 @@ import {
   formatBytes,
   getAudioBlob,
   getLocalStorageBytes,
+  listCachedBlobIds,
   loadStoredEq,
   loadStoredPlaylists,
   loadStoredRate,
@@ -47,10 +50,17 @@ import {
 import { buildApiUrl } from './lib/api';
 import { HERO_BANNER_URL, STARTER_PLAYLISTS, STARTER_TRACKS } from './lib/curatedTracks';
 import { extractLocalAudioMetadata } from './lib/id3Parser';
+import {
+  deriveTitleFromAudioUrl,
+  getOpenAudioStreamPath,
+  isAudioElementTrack,
+  isDirectAudioUrl,
+} from './lib/openAudio';
 import { extractYouTubeId, formatTime, loadYouTubeIframeAPI } from './lib/youtube';
 import {
   EQ_FREQUENCIES,
   type ActiveTab,
+  type OpenAudioSearchItem,
   type Playlist,
   type RepeatMode,
   type Track,
@@ -71,8 +81,10 @@ export default function App() {
 
   // Navigation & filter state
   const [activeTab, setActiveTab] = useState<ActiveTab>('home');
-  const [homeFilter, setHomeFilter] = useState<'all' | 'youtube' | 'local'>('all');
-  const [libraryFilter, setLibraryFilter] = useState<'all' | 'local' | 'youtube' | 'favorites' | 'playlists'>('all');
+  const [homeFilter, setHomeFilter] = useState<'all' | 'offline' | 'open' | 'youtube' | 'local'>('all');
+  const [libraryFilter, setLibraryFilter] = useState<
+    'all' | 'offline' | 'local' | 'open' | 'youtube' | 'favorites' | 'playlists'
+  >('all');
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
 
   // Player state
@@ -97,8 +109,14 @@ export default function App() {
   const [sleepEndAt, setSleepEndAt] = useState<number | null>(null);
   const [sleepRemainingSec, setSleepRemainingSec] = useState<number | null>(null);
 
-  // Search & YouTube import
+  // Search & import (Open Audio Offline + YouTube)
+  const [searchMode, setSearchMode] = useState<'open' | 'youtube'>('open');
   const [searchQuery, setSearchQuery] = useState('');
+  const [openResults, setOpenResults] = useState<OpenAudioSearchItem[]>([]);
+  const [isSearchingOpen, setIsSearchingOpen] = useState(false);
+  const [directUrlInput, setDirectUrlInput] = useState('');
+  const [isImportingDirect, setIsImportingDirect] = useState(false);
+  const [downloadingIds, setDownloadingIds] = useState<Set<string>>(() => new Set());
   const [ytResults, setYtResults] = useState<YouTubeSearchItem[]>([]);
   const [isSearchingYt, setIsSearchingYt] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
@@ -212,6 +230,23 @@ export default function App() {
 
   useEffect(() => {
     refreshStorageBytes();
+    // Reconcile offlineCached flags for open-audio tracks against IndexedDB on startup
+    listCachedBlobIds().then((ids) => {
+      const idSet = new Set(ids);
+      setTracks((prev) => {
+        let changed = false;
+        const next = prev.map((t) => {
+          if (t.source !== 'open') return t;
+          const cached = idSet.has(t.id);
+          if (Boolean(t.offlineCached) !== cached) {
+            changed = true;
+            return { ...t, offlineCached: cached };
+          }
+          return t;
+        });
+        return changed ? next : prev;
+      });
+    });
   }, [refreshStorageBytes]);
 
   // Sleep timer countdown
@@ -290,7 +325,7 @@ export default function App() {
     if (!active) return;
 
     if (repeatModeRef.current === 'one') {
-      if (active.source === 'local' && audioRef.current) {
+      if (isAudioElementTrack(active) && audioRef.current) {
         audioRef.current.currentTime = 0;
         audioRef.current.play().catch(() => {});
       } else if (active.source === 'youtube' && ytPlayerRef.current?.seekTo) {
@@ -423,7 +458,7 @@ export default function App() {
 
       // Clicking the active track toggles play/pause
       if (currentTrackRef.current?.id === track.id) {
-        if (track.source === 'local' && audioRef.current) {
+        if (isAudioElementTrack(track) && audioRef.current) {
           if (audioRef.current.paused) {
             ensureAudioGraph();
             audioCtxRef.current?.resume().catch(() => {});
@@ -449,7 +484,7 @@ export default function App() {
         prev.map((t) => (t.id === track.id ? { ...t, lastPlayedAt: Date.now() } : t))
       );
 
-      if (track.source === 'local') {
+      if (track.source === 'local' || track.source === 'open') {
         try {
           ytPlayerRef.current?.pauseVideo?.();
         } catch {
@@ -457,25 +492,43 @@ export default function App() {
         }
         setVideoMode(false);
 
-        const blob = await getAudioBlob(track.id);
-        if (!blob || !audioRef.current) {
+        const cachedBlob = await getAudioBlob(track.id).catch(() => null);
+        if (!audioRef.current) return;
+
+        let targetSrc: string | null = null;
+        if (cachedBlob) {
+          if (currentBlobUrlRef.current) {
+            URL.revokeObjectURL(currentBlobUrlRef.current);
+          }
+          const blobUrl = URL.createObjectURL(cachedBlob);
+          currentBlobUrlRef.current = blobUrl;
+          targetSrc = blobUrl;
+        } else if (track.source === 'local') {
           setIsBuffering(false);
           setIsPlaying(false);
           showToast('File audio lokal tidak ditemukan. Silakan impor ulang.');
           return;
+        } else {
+          if (!navigator.onLine) {
+            setIsBuffering(false);
+            setIsPlaying(false);
+            showToast('Lagu ini belum disimpan offline. Hubungkan internet lalu tekan Simpan Offline.');
+            return;
+          }
+          targetSrc = getOpenAudioStreamPath(track, false);
+          if (!targetSrc) {
+            setIsBuffering(false);
+            setIsPlaying(false);
+            showToast('Tautan aliran audio tidak valid.');
+            return;
+          }
         }
-
-        if (currentBlobUrlRef.current) {
-          URL.revokeObjectURL(currentBlobUrlRef.current);
-        }
-        const url = URL.createObjectURL(blob);
-        currentBlobUrlRef.current = url;
 
         ensureAudioGraph();
         if (audioCtxRef.current?.state === 'suspended') {
           audioCtxRef.current.resume().catch(() => {});
         }
-        audioRef.current.src = url;
+        audioRef.current.src = targetSrc;
         audioRef.current.volume = volumeRef.current;
         audioRef.current.playbackRate = rateRef.current;
         audioRef.current
@@ -487,7 +540,11 @@ export default function App() {
           .catch(() => {
             setIsBuffering(false);
             setIsPlaying(false);
-            showToast('Tekan tombol putar sekali lagi untuk memulai audio.');
+            showToast(
+              cachedBlob
+                ? 'Tekan tombol putar sekali lagi untuk memulai audio.'
+                : 'Gagal memutar aliran audio. Coba simpan offline atau periksa koneksi.'
+            );
           });
       } else if (track.youtubeId) {
         if (audioRef.current) {
@@ -509,7 +566,7 @@ export default function App() {
       }
       return;
     }
-    if (active.source === 'local' && audioRef.current) {
+    if (isAudioElementTrack(active) && audioRef.current) {
       if (audioRef.current.paused) {
         ensureAudioGraph();
         audioCtxRef.current?.resume().catch(() => {});
@@ -530,7 +587,7 @@ export default function App() {
     setCurrentTime(time);
     const active = currentTrackRef.current;
     if (!active) return;
-    if (active.source === 'local' && audioRef.current) {
+    if (isAudioElementTrack(active) && audioRef.current) {
       audioRef.current.currentTime = time;
     } else if (active.source === 'youtube' && ytReadyRef.current && ytPlayerRef.current?.seekTo) {
       ytPlayerRef.current.seekTo(time, true);
@@ -750,6 +807,192 @@ export default function App() {
     else playTrack(track, [track, ...tracks]);
   };
 
+  // Search open-audio catalog (Audius downloadable tracks)
+  const handleSearchOpenAudio = async (e?: React.FormEvent, overrideQuery?: string) => {
+    if (e) e.preventDefault();
+    const q = (overrideQuery ?? searchQuery).trim();
+    if (q.length < 2) {
+      setSearchError('Ketik minimal 2 karakter untuk mencari di katalog terbuka.');
+      return;
+    }
+    setSearchError(null);
+    setIsSearchingOpen(true);
+    try {
+      const res = await fetch(buildApiUrl(`/api/open-audio/search?q=${encodeURIComponent(q)}`));
+      const data = await res.json();
+      if (!res.ok) {
+        setSearchError(data.error || 'Katalog musik terbuka tidak tersedia.');
+        setOpenResults([]);
+      } else {
+        const items = Array.isArray(data.items) ? data.items : [];
+        setOpenResults(items);
+        if (items.length === 0) {
+          setSearchError('Tidak ditemukan trek unduh bebas untuk kata kunci ini. Coba kata kunci lain.');
+        }
+      }
+    } catch {
+      setSearchError('Gagal terhubung ke server katalog musik terbuka.');
+      setOpenResults([]);
+    } finally {
+      setIsSearchingOpen(false);
+    }
+  };
+
+  // Save an open-audio track permanently into IndexedDB for offline playback
+  const handleSaveTrackOffline = useCallback(
+    async (track: Track) => {
+      if (track.source !== 'open' || !track.allowOffline) return;
+      const downloadUrl = getOpenAudioStreamPath(track, true);
+      if (!downloadUrl) {
+        showToast('Tautan unduhan offline tidak valid.');
+        return;
+      }
+
+      setDownloadingIds((prev) => new Set(prev).add(track.id));
+      try {
+        const res = await fetch(downloadUrl);
+        if (!res.ok) {
+          let errMsg = 'Gagal menyimpan lagu untuk offline.';
+          try {
+            const payload = await res.json();
+            if (payload?.error) errMsg = payload.error;
+          } catch {
+            // Ignore JSON parse fallback
+          }
+          showToast(errMsg);
+          return;
+        }
+
+        const blob = await res.blob();
+        if (!blob || blob.size === 0) {
+          showToast('File audio kosong, tidak bisa disimpan offline.');
+          return;
+        }
+
+        await saveAudioBlob(track.id, blob);
+        setTracks((prev) => {
+          const exists = prev.some((t) => t.id === track.id);
+          const updated: Track = {
+            ...track,
+            offlineCached: true,
+            fileSize: blob.size,
+            mimeType: blob.type || 'audio/mpeg',
+            savedOfflineAt: Date.now(),
+          };
+          return exists ? prev.map((t) => (t.id === track.id ? updated : t)) : [updated, ...prev];
+        });
+        await refreshStorageBytes();
+        showToast(`Tersimpan offline (${formatBytes(blob.size)}).`);
+      } catch {
+        showToast('Koneksi gagal saat menyimpan lagu offline.');
+      } finally {
+        setDownloadingIds((prev) => {
+          const next = new Set(prev);
+          next.delete(track.id);
+          return next;
+        });
+      }
+    },
+    [refreshStorageBytes, showToast]
+  );
+
+  const handleRemoveOfflineCache = useCallback(
+    async (trackId: string) => {
+      await deleteAudioBlob(trackId).catch(() => {});
+      setTracks((prev) =>
+        prev.map((t) =>
+          t.id === trackId ? { ...t, offlineCached: false, savedOfflineAt: undefined } : t
+        )
+      );
+      await refreshStorageBytes();
+      showToast('Simpanan offline dihapus dari perangkat.');
+    },
+    [refreshStorageBytes, showToast]
+  );
+
+  const handleOpenAudioSearchItem = async (
+    item: OpenAudioSearchItem,
+    action: 'play' | 'save' | 'offline'
+  ) => {
+    const id = `open-aud-${item.id}`;
+    const existing = tracks.find((t) => t.id === id);
+    const track: Track =
+      existing || {
+        id,
+        title: item.title,
+        artist: item.artist,
+        duration: item.duration || 0,
+        source: 'open',
+        audiusId: item.id,
+        providerLabel: 'Audius',
+        allowOffline: item.allowOffline,
+        artworkUrl: item.artworkUrl,
+        addedAt: Date.now(),
+      };
+
+    if (!existing) {
+      setTracks((prev) => [track, ...prev]);
+    }
+
+    if (action === 'offline') {
+      if (track.offlineCached) {
+        showToast('Lagu ini sudah tersimpan offline.');
+      } else {
+        await handleSaveTrackOffline(track);
+      }
+      return;
+    }
+
+    if (action === 'save') {
+      showToast(existing ? 'Sudah ada di koleksi Anda.' : 'Ditambahkan ke koleksi.');
+      return;
+    }
+
+    playTrack(track, existing ? tracks : [track, ...tracks]);
+  };
+
+  // Import direct legal audio URL (user's own server or Creative Commons MP3/M4A/WAV/OGG)
+  const handleImportDirectAudioUrl = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = directUrlInput.trim();
+    if (!isDirectAudioUrl(raw)) {
+      showToast('Masukkan tautan HTTP/HTTPS file audio publik yang valid.');
+      return;
+    }
+
+    const existing = tracks.find((t) => t.source === 'open' && t.streamUrl === raw);
+    if (existing) {
+      setDirectUrlInput('');
+      playTrack(existing, tracks);
+      showToast('Tautan audio sudah ada di koleksi.');
+      return;
+    }
+
+    setIsImportingDirect(true);
+    try {
+      const id = `open-url-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const title = deriveTitleFromAudioUrl(raw);
+      const hostname = new URL(raw).hostname.replace(/^www\./, '');
+      const track: Track = {
+        id,
+        title,
+        artist: hostname,
+        duration: 0,
+        source: 'open',
+        streamUrl: raw,
+        providerLabel: 'URL Audio',
+        allowOffline: true,
+        addedAt: Date.now(),
+      };
+      setTracks((prev) => [track, ...prev]);
+      setDirectUrlInput('');
+      showToast('Tautan audio ditambahkan. Sedang menyimpan offline...');
+      await handleSaveTrackOffline(track);
+    } finally {
+      setIsImportingDirect(false);
+    }
+  };
+
   const handleToggleFavorite = useCallback((trackId: string) => {
     setTracks((prev) =>
       prev.map((t) => (t.id === trackId ? { ...t, isFavorite: !t.isFavorite } : t))
@@ -759,7 +1002,7 @@ export default function App() {
   const handleRemoveTrack = useCallback(
     async (trackId: string) => {
       const target = tracksRef.current.find((t) => t.id === trackId);
-      if (target?.source === 'local') {
+      if (target && (target.source === 'local' || target.offlineCached)) {
         await deleteAudioBlob(trackId).catch(() => {});
         refreshStorageBytes();
       }
@@ -815,11 +1058,17 @@ export default function App() {
 
   // Computed views
   const localCount = useMemo(() => tracks.filter((t) => t.source === 'local').length, [tracks]);
+  const openCount = useMemo(() => tracks.filter((t) => t.source === 'open').length, [tracks]);
+  const offlineReadyCount = useMemo(
+    () => tracks.filter((t) => t.source === 'local' || t.offlineCached).length,
+    [tracks]
+  );
   const ytCount = useMemo(() => tracks.filter((t) => t.source === 'youtube').length, [tracks]);
   const favCount = useMemo(() => tracks.filter((t) => t.isFavorite).length, [tracks]);
 
   const homeTracks = useMemo(() => {
     if (homeFilter === 'all') return tracks;
+    if (homeFilter === 'offline') return tracks.filter((t) => t.source === 'local' || t.offlineCached);
     return tracks.filter((t) => t.source === homeFilter);
   }, [tracks, homeFilter]);
 
@@ -842,7 +1091,9 @@ export default function App() {
         .map((id) => tracks.find((t) => t.id === id))
         .filter((t): t is Track => Boolean(t));
     }
+    if (libraryFilter === 'offline') return tracks.filter((t) => t.source === 'local' || t.offlineCached);
     if (libraryFilter === 'local') return tracks.filter((t) => t.source === 'local');
+    if (libraryFilter === 'open') return tracks.filter((t) => t.source === 'open');
     if (libraryFilter === 'youtube') return tracks.filter((t) => t.source === 'youtube');
     if (libraryFilter === 'favorites') return tracks.filter((t) => t.isFavorite);
     return tracks;
@@ -906,24 +1157,31 @@ export default function App() {
       <audio
         ref={audioRef}
         onTimeUpdate={() => {
-          if (currentTrackRef.current?.source === 'local' && audioRef.current) {
+          if (isAudioElementTrack(currentTrackRef.current) && audioRef.current) {
             setCurrentTime(audioRef.current.currentTime);
           }
         }}
         onLoadedMetadata={() => {
-          if (currentTrackRef.current?.source === 'local' && audioRef.current) {
+          if (isAudioElementTrack(currentTrackRef.current) && audioRef.current) {
             const d = audioRef.current.duration;
             if (Number.isFinite(d) && d > 0) setDuration(d);
           }
         }}
         onPlay={() => {
-          if (currentTrackRef.current?.source === 'local') {
+          if (isAudioElementTrack(currentTrackRef.current)) {
             setIsPlaying(true);
             setIsBuffering(false);
           }
         }}
         onPause={() => {
-          if (currentTrackRef.current?.source === 'local') setIsPlaying(false);
+          if (isAudioElementTrack(currentTrackRef.current)) setIsPlaying(false);
+        }}
+        onError={() => {
+          if (isAudioElementTrack(currentTrackRef.current)) {
+            setIsBuffering(false);
+            setIsPlaying(false);
+            showToast('Aliran audio tidak dapat dimuat. Simpan offline saat terhubung internet.');
+          }
         }}
         onEnded={handleTrackEnded}
       />
@@ -1238,9 +1496,11 @@ export default function App() {
                   </div>
 
                   {/* Interactive source filter */}
-                  <div className="inline-flex items-center gap-1 self-start rounded-xl bg-[#0D0D0F] border border-white/[0.06] p-1">
+                  <div className="inline-flex items-center gap-1 self-start rounded-xl bg-[#0D0D0F] border border-white/[0.06] p-1 overflow-x-auto no-scrollbar max-w-full">
                     {([
                       ['all', 'Semua'],
+                      ['offline', 'Offline'],
+                      ['open', 'Terbuka'],
                       ['youtube', 'YouTube'],
                       ['local', 'Lokal'],
                     ] as const).map(([key, label]) => (
@@ -1248,7 +1508,7 @@ export default function App() {
                         key={key}
                         type="button"
                         onClick={() => setHomeFilter(key)}
-                        className={`h-8 rounded-lg px-3.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                        className={`h-8 rounded-lg px-3.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                           homeFilter === key
                             ? 'bg-white/[0.1] text-[#E5C78E]'
                             : 'text-[#9A9891] hover:text-[#F4F3EF]'
@@ -1263,16 +1523,33 @@ export default function App() {
                 {homeTracks.length === 0 ? (
                   <div className="rounded-2xl bg-[#0D0D0F] border border-white/[0.06] px-6 py-12 text-center">
                     <p className="text-sm text-[#9A9891]">
-                      Belum ada musik {homeFilter === 'local' ? 'lokal' : 'YouTube'} di koleksi.
+                      Belum ada musik{' '}
+                      {homeFilter === 'local'
+                        ? 'lokal'
+                        : homeFilter === 'offline'
+                          ? 'tersimpan offline'
+                          : homeFilter === 'open'
+                            ? 'katalog terbuka'
+                            : 'YouTube'}{' '}
+                      di koleksi.
                     </p>
                     <button
                       type="button"
-                      onClick={() =>
-                        homeFilter === 'local' ? fileInputRef.current?.click() : setActiveTab('search')
-                      }
+                      onClick={() => {
+                        if (homeFilter === 'local') {
+                          fileInputRef.current?.click();
+                        } else {
+                          setSearchMode(homeFilter === 'youtube' ? 'youtube' : 'open');
+                          setActiveTab('search');
+                        }
+                      }}
                       className="mt-4 inline-flex h-10 items-center gap-2 rounded-xl bg-[#D4AF6A] px-4 text-xs font-semibold text-[#09090B] hover:bg-[#E5C78E]"
                     >
-                      {homeFilter === 'local' ? 'Impor File Audio' : 'Cari Lagu YouTube'}
+                      {homeFilter === 'local'
+                        ? 'Impor File Audio'
+                        : homeFilter === 'youtube'
+                          ? 'Cari Lagu YouTube'
+                          : 'Cari Musik Terbuka (Offline)'}
                     </button>
                   </div>
                 ) : (
@@ -1284,8 +1561,11 @@ export default function App() {
                         index={idx}
                         isActive={currentTrack?.id === track.id}
                         isPlaying={isPlaying}
+                        isDownloadingOffline={downloadingIds.has(track.id)}
                         onPlay={(t) => playTrack(t, homeTracks)}
                         onToggleFavorite={handleToggleFavorite}
+                        onSaveOffline={handleSaveTrackOffline}
+                        onRemoveOffline={handleRemoveOfflineCache}
                         onAddToPlaylist={(t) => {
                           setPlaylistModalTrack(t);
                           setPlaylistModalOpen(true);
@@ -1298,20 +1578,61 @@ export default function App() {
             </div>
           )}
 
-          {/* TAB 2: CARI & YOUTUBE */}
+          {/* TAB 2: CARI (KATALOG TERBUKA OFFLINE & YOUTUBE) */}
           {activeTab === 'search' && (
-            <div className="space-y-8">
-              <div>
-                <h1 className="text-2xl sm:text-3xl font-semibold text-[#F4F3EF]">
-                  Cari &amp; Tambah YouTube
-                </h1>
-                <p className="mt-1.5 text-sm text-[#9A9891]">
-                  Cari lagu langsung dari YouTube, saring koleksi lokal, atau tempel tautan video.
-                </p>
+            <div className="space-y-7">
+              <div className="flex flex-col gap-4">
+                <div>
+                  <h1 className="text-2xl sm:text-3xl font-semibold text-[#F4F3EF]">
+                    {searchMode === 'open' ? 'Cari Musik Terbuka (Offline)' : 'Cari & Tambah YouTube'}
+                  </h1>
+                  <p className="mt-1.5 text-sm text-[#9A9891]">
+                    {searchMode === 'open'
+                      ? 'Temukan lagu dari katalog terbuka (Audius) yang mengizinkan unduhan, lalu simpan ke perangkat untuk diputar offline.'
+                      : 'Cari lagu langsung dari YouTube (hanya online) atau tempel tautan video.'}
+                  </p>
+                </div>
+
+                {/* Source mode switcher */}
+                <div className="inline-flex items-center gap-1 self-start rounded-xl bg-[#0D0D0F] border border-white/[0.08] p-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchMode('open');
+                      setSearchError(null);
+                    }}
+                    className={`flex h-9 items-center gap-1.5 rounded-lg px-4 text-xs font-medium transition-colors whitespace-nowrap ${
+                      searchMode === 'open'
+                        ? 'bg-[#D4AF6A] text-[#09090B]'
+                        : 'text-[#9A9891] hover:text-[#F4F3EF]'
+                    }`}
+                  >
+                    <Download size={14} />
+                    Katalog Terbuka (Offline)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchMode('youtube');
+                      setSearchError(null);
+                    }}
+                    className={`flex h-9 items-center gap-1.5 rounded-lg px-4 text-xs font-medium transition-colors whitespace-nowrap ${
+                      searchMode === 'youtube'
+                        ? 'bg-[#D4AF6A] text-[#09090B]'
+                        : 'text-[#9A9891] hover:text-[#F4F3EF]'
+                    }`}
+                  >
+                    <Globe size={14} />
+                    YouTube (Online)
+                  </button>
+                </div>
               </div>
 
-              {/* YouTube live search form */}
-              <form onSubmit={handleSearchYouTube} className="flex flex-col sm:flex-row gap-2.5">
+              {/* Search form */}
+              <form
+                onSubmit={searchMode === 'open' ? handleSearchOpenAudio : handleSearchYouTube}
+                className="flex flex-col sm:flex-row gap-2.5"
+              >
                 <div className="relative flex-1">
                   <Search
                     size={17}
@@ -1321,7 +1642,11 @@ export default function App() {
                     type="text"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Ketik judul lagu, artis, atau album..."
+                    placeholder={
+                      searchMode === 'open'
+                        ? 'Cari judul atau genre (contoh: piano, lofi, jazz)...'
+                        : 'Ketik judul lagu, artis, atau album...'
+                    }
                     className="h-12 w-full rounded-xl bg-[#0D0D0F] border border-white/[0.1] pl-10 pr-10 text-sm text-[#F4F3EF] placeholder:text-[#6E6C66] focus:border-[#D4AF6A] focus:outline-none"
                   />
                   {searchQuery && (
@@ -1329,6 +1654,7 @@ export default function App() {
                       type="button"
                       onClick={() => {
                         setSearchQuery('');
+                        setOpenResults([]);
                         setYtResults([]);
                         setSearchError(null);
                       }}
@@ -1341,41 +1667,79 @@ export default function App() {
                 </div>
                 <button
                   type="submit"
-                  disabled={isSearchingYt}
+                  disabled={searchMode === 'open' ? isSearchingOpen : isSearchingYt}
                   className="flex h-12 shrink-0 items-center justify-center gap-2 rounded-xl bg-[#D4AF6A] px-6 text-sm font-semibold text-[#09090B] hover:bg-[#E5C78E] disabled:opacity-60 transition-colors whitespace-nowrap"
                 >
-                  {isSearchingYt && <Loader2 size={16} className="animate-spin" />}
-                  Cari YouTube
+                  {(searchMode === 'open' ? isSearchingOpen : isSearchingYt) && (
+                    <Loader2 size={16} className="animate-spin" />
+                  )}
+                  {searchMode === 'open' ? 'Cari Katalog' : 'Cari YouTube'}
                 </button>
               </form>
 
-              {/* Direct YouTube URL import */}
-              <form
-                onSubmit={handleImportYouTubeUrl}
-                className="rounded-2xl bg-[#0D0D0F] border border-white/[0.07] p-4 sm:p-5"
-              >
-                <div className="flex items-center gap-2 text-xs font-medium text-[#D4D2CC] mb-2.5">
-                  <Link2 size={14} className="text-[#E5C78E]" />
-                  <span>Tempel Tautan atau ID Video YouTube</span>
-                </div>
-                <div className="flex flex-col sm:flex-row gap-2.5">
-                  <input
-                    type="text"
-                    value={ytUrlInput}
-                    onChange={(e) => setYtUrlInput(e.target.value)}
-                    placeholder="https://www.youtube.com/watch?v=... atau https://youtu.be/..."
-                    className="h-11 flex-1 rounded-xl bg-[#050505] border border-white/[0.1] px-3.5 text-sm text-[#F4F3EF] placeholder:text-[#6E6C66] focus:border-[#D4AF6A] focus:outline-none"
-                  />
-                  <button
-                    type="submit"
-                    disabled={isImportingYt || !ytUrlInput.trim()}
-                    className="flex h-11 shrink-0 items-center justify-center gap-2 rounded-xl border border-[#D4AF6A]/45 px-5 text-xs font-semibold text-[#E5C78E] hover:bg-[#D4AF6A]/10 disabled:opacity-45 transition-colors whitespace-nowrap"
-                  >
-                    {isImportingYt && <Loader2 size={14} className="animate-spin" />}
-                    Tambahkan &amp; Putar
-                  </button>
-                </div>
-              </form>
+              {/* Direct URL import */}
+              {searchMode === 'open' ? (
+                <form
+                  onSubmit={handleImportDirectAudioUrl}
+                  className="rounded-2xl bg-[#0D0D0F] border border-white/[0.07] p-4 sm:p-5"
+                >
+                  <div className="flex items-center gap-2 text-xs font-medium text-[#D4D2CC] mb-2.5">
+                    <Link2 size={14} className="text-[#E5C78E]" />
+                    <span>Tempel Tautan Audio Langsung (Server Pribadi / Creative Commons)</span>
+                  </div>
+                  <div className="flex flex-col sm:flex-row gap-2.5">
+                    <input
+                      type="url"
+                      value={directUrlInput}
+                      onChange={(e) => setDirectUrlInput(e.target.value)}
+                      placeholder="https://contoh-domain.com/musik/lagu.mp3"
+                      className="h-11 flex-1 rounded-xl bg-[#050505] border border-white/[0.1] px-3.5 text-sm text-[#F4F3EF] placeholder:text-[#6E6C66] focus:border-[#D4AF6A] focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={isImportingDirect || !directUrlInput.trim()}
+                      className="flex h-11 shrink-0 items-center justify-center gap-2 rounded-xl border border-[#D4AF6A]/45 px-5 text-xs font-semibold text-[#E5C78E] hover:bg-[#D4AF6A]/10 disabled:opacity-45 transition-colors whitespace-nowrap"
+                    >
+                      {isImportingDirect ? (
+                        <Loader2 size={14} className="animate-spin" />
+                      ) : (
+                        <Download size={14} />
+                      )}
+                      Simpan Offline
+                    </button>
+                  </div>
+                  <p className="mt-2 text-[11px] text-[#6E6C66]">
+                    Mendukung MP3, M4A, WAV, OGG, FLAC, atau AAC publik (maks. 30 MB per lagu).
+                  </p>
+                </form>
+              ) : (
+                <form
+                  onSubmit={handleImportYouTubeUrl}
+                  className="rounded-2xl bg-[#0D0D0F] border border-white/[0.07] p-4 sm:p-5"
+                >
+                  <div className="flex items-center gap-2 text-xs font-medium text-[#D4D2CC] mb-2.5">
+                    <Link2 size={14} className="text-[#E5C78E]" />
+                    <span>Tempel Tautan atau ID Video YouTube</span>
+                  </div>
+                  <div className="flex flex-col sm:flex-row gap-2.5">
+                    <input
+                      type="text"
+                      value={ytUrlInput}
+                      onChange={(e) => setYtUrlInput(e.target.value)}
+                      placeholder="https://www.youtube.com/watch?v=... atau https://youtu.be/..."
+                      className="h-11 flex-1 rounded-xl bg-[#050505] border border-white/[0.1] px-3.5 text-sm text-[#F4F3EF] placeholder:text-[#6E6C66] focus:border-[#D4AF6A] focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={isImportingYt || !ytUrlInput.trim()}
+                      className="flex h-11 shrink-0 items-center justify-center gap-2 rounded-xl border border-[#D4AF6A]/45 px-5 text-xs font-semibold text-[#E5C78E] hover:bg-[#D4AF6A]/10 disabled:opacity-45 transition-colors whitespace-nowrap"
+                    >
+                      {isImportingYt && <Loader2 size={14} className="animate-spin" />}
+                      Tambahkan &amp; Putar
+                    </button>
+                  </div>
+                </form>
+              )}
 
               {/* Search error */}
               {searchError && (
@@ -1397,8 +1761,11 @@ export default function App() {
                         track={track}
                         isActive={currentTrack?.id === track.id}
                         isPlaying={isPlaying}
+                        isDownloadingOffline={downloadingIds.has(track.id)}
                         onPlay={(t) => playTrack(t, localMatchingSearch)}
                         onToggleFavorite={handleToggleFavorite}
+                        onSaveOffline={handleSaveTrackOffline}
+                        onRemoveOffline={handleRemoveOfflineCache}
                         onAddToPlaylist={(t) => {
                           setPlaylistModalTrack(t);
                           setPlaylistModalOpen(true);
@@ -1409,8 +1776,104 @@ export default function App() {
                 </section>
               )}
 
+              {/* Open Audio search results */}
+              {searchMode === 'open' && openResults.length > 0 && (
+                <section>
+                  <div className="flex items-center justify-between mb-3">
+                    <h2 className="text-base font-semibold text-[#F4F3EF]">
+                      Hasil Katalog Terbuka ({openResults.length})
+                    </h2>
+                    <span className="text-xs text-[#9A9891]">Siap disimpan offline</span>
+                  </div>
+                  <div className="divide-y divide-white/[0.05]">
+                    {openResults.map((item) => {
+                      const trackId = `open-aud-${item.id}`;
+                      const savedTrack = tracks.find((t) => t.id === trackId);
+                      const isCached = Boolean(savedTrack?.offlineCached);
+                      const isDownloading = downloadingIds.has(trackId);
+                      const isActive = currentTrack?.id === trackId;
+                      return (
+                        <div
+                          key={item.id}
+                          className="flex items-center gap-3 px-2 py-2.5 rounded-xl hover:bg-white/[0.04] transition-colors"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => handleOpenAudioSearchItem(item, 'play')}
+                            className="flex flex-1 min-w-0 items-center gap-3.5 text-left"
+                          >
+                            <div className="relative h-12 w-12 shrink-0 overflow-hidden rounded-lg border border-white/[0.06]">
+                              <ArtworkImage
+                                src={item.artworkUrl}
+                                alt={item.title}
+                                className="h-full w-full"
+                                iconSize={18}
+                              />
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div
+                                className={`line-clamp-1 text-sm font-medium ${
+                                  isActive ? 'text-[#E5C78E]' : 'text-[#F4F3EF]'
+                                }`}
+                              >
+                                {item.title}
+                              </div>
+                              <div className="mt-0.5 flex items-center gap-1.5 text-xs text-[#9A9891] truncate">
+                                <span className="truncate">{item.artist}</span>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-mono tabular-nums shrink-0">
+                                  {item.durationText}
+                                </span>
+                                {isCached && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="text-[#E5C78E] shrink-0">Offline</span>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={isDownloading}
+                            onClick={() => handleOpenAudioSearchItem(item, 'offline')}
+                            className={`flex h-9 shrink-0 items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition-colors whitespace-nowrap disabled:opacity-60 ${
+                              isCached
+                                ? 'bg-[#D4AF6A]/15 text-[#E5C78E]'
+                                : 'bg-white/[0.06] text-[#F4F3EF] hover:bg-[#D4AF6A] hover:text-[#09090B]'
+                            }`}
+                            aria-label={`Simpan offline ${item.title}`}
+                          >
+                            {isDownloading ? (
+                              <Loader2 size={14} className="animate-spin" />
+                            ) : isCached ? (
+                              <CheckCircle2 size={14} />
+                            ) : (
+                              <Download size={14} />
+                            )}
+                            <span className="hidden sm:inline">
+                              {isDownloading ? 'Menyimpan...' : isCached ? 'Tersimpan' : 'Simpan Offline'}
+                            </span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => handleOpenAudioSearchItem(item, 'save')}
+                            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[#9A9891] hover:text-[#E5C78E] hover:bg-white/[0.06]"
+                            aria-label={`Tambahkan ${item.title} ke koleksi`}
+                          >
+                            <Plus size={17} />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              )}
+
               {/* YouTube search results */}
-              {ytResults.length > 0 && (
+              {searchMode === 'youtube' && ytResults.length > 0 && (
                 <section>
                   <h2 className="text-base font-semibold text-[#F4F3EF] mb-3">
                     Hasil Pencarian YouTube
@@ -1474,32 +1937,51 @@ export default function App() {
               )}
 
               {/* Quick genre suggestions when idle */}
-              {ytResults.length === 0 && !isSearchingYt && !searchError && (
-                <section>
-                  <h2 className="text-sm font-medium text-[#9A9891] mb-3">Coba Pencarian Cepat</h2>
-                  <div className="flex flex-wrap gap-2">
-                    {[
-                      'Akustik Indonesia santai',
-                      'Lofi chill beats malam',
-                      'Piano klasik Chopin',
-                      'Jazz instrumental coffee shop',
-                      'Gitar fingerstyle tenang',
-                    ].map((preset) => (
-                      <button
-                        key={preset}
-                        type="button"
-                        onClick={() => {
-                          setSearchQuery(preset);
-                          handleSearchYouTube(undefined, preset);
-                        }}
-                        className="h-10 rounded-xl bg-[#0D0D0F] border border-white/[0.08] px-4 text-xs font-medium text-[#D4D2CC] hover:border-[#D4AF6A]/45 hover:text-[#E5C78E] transition-colors whitespace-nowrap"
-                      >
-                        {preset}
-                      </button>
-                    ))}
-                  </div>
-                </section>
-              )}
+              {((searchMode === 'open' && openResults.length === 0 && !isSearchingOpen) ||
+                (searchMode === 'youtube' && ytResults.length === 0 && !isSearchingYt)) &&
+                !searchError && (
+                  <section>
+                    <h2 className="text-sm font-medium text-[#9A9891] mb-3">
+                      {searchMode === 'open'
+                        ? 'Coba Cari Musik Bebas Unduh'
+                        : 'Coba Pencarian Cepat'}
+                    </h2>
+                    <div className="flex flex-wrap gap-2">
+                      {(searchMode === 'open'
+                        ? [
+                            'piano instrumental',
+                            'lofi chill',
+                            'acoustic guitar',
+                            'ambient rain',
+                            'jazz lounge',
+                          ]
+                        : [
+                            'Akustik Indonesia santai',
+                            'Lofi chill beats malam',
+                            'Piano klasik Chopin',
+                            'Jazz instrumental coffee shop',
+                            'Gitar fingerstyle tenang',
+                          ]
+                      ).map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => {
+                            setSearchQuery(preset);
+                            if (searchMode === 'open') {
+                              handleSearchOpenAudio(undefined, preset);
+                            } else {
+                              handleSearchYouTube(undefined, preset);
+                            }
+                          }}
+                          className="h-10 rounded-xl bg-[#0D0D0F] border border-white/[0.08] px-4 text-xs font-medium text-[#D4D2CC] hover:border-[#D4AF6A]/45 hover:text-[#E5C78E] transition-colors whitespace-nowrap"
+                        >
+                          {preset}
+                        </button>
+                      ))}
+                    </div>
+                  </section>
+                )}
             </div>
           )}
 
@@ -1512,7 +1994,7 @@ export default function App() {
                     {selectedPlaylist ? selectedPlaylist.name : 'Koleksi Musik'}
                   </h1>
                   <p className="mt-1 text-xs text-[#9A9891] font-mono tabular-nums">
-                    {localCount} lokal · {ytCount} YouTube · {favCount} favorit · Penyimpanan {formatBytes(storageBytes)}
+                    {offlineReadyCount} siap offline ({localCount} lokal) · {openCount} terbuka · {ytCount} YouTube · {favCount} favorit · Penyimpanan {formatBytes(storageBytes)}
                   </p>
                 </div>
 
@@ -1554,6 +2036,8 @@ export default function App() {
                 <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
                   {([
                     ['all', 'Semua Trek'],
+                    ['offline', 'Tersimpan Offline'],
+                    ['open', 'Katalog Terbuka'],
                     ['local', 'Musik Lokal'],
                     ['youtube', 'YouTube'],
                     ['favorites', 'Favorit'],
@@ -1625,16 +2109,22 @@ export default function App() {
                   <h2 className="mt-4 text-base font-semibold text-[#F4F3EF]">
                     {libraryFilter === 'local'
                       ? 'Belum ada musik lokal tersimpan'
-                      : libraryFilter === 'favorites'
-                        ? 'Belum ada lagu favorit'
-                        : 'Daftar ini masih kosong'}
+                      : libraryFilter === 'offline'
+                        ? 'Belum ada lagu tersimpan offline'
+                        : libraryFilter === 'open'
+                          ? 'Belum ada lagu katalog terbuka'
+                          : libraryFilter === 'favorites'
+                            ? 'Belum ada lagu favorit'
+                            : 'Daftar ini masih kosong'}
                   </h2>
                   <p className="mt-1.5 text-xs text-[#9A9891] max-w-sm mx-auto leading-relaxed">
                     {libraryFilter === 'local'
                       ? 'Impor file MP3, FLAC, WAV, atau M4A dari perangkat Anda. Semua lagu disimpan offline di memori browser/aplikasi.'
-                      : 'Tambahkan lagu dari tab Cari atau tekan tombol hati pada lagu yang Anda sukai.'}
+                      : libraryFilter === 'offline' || libraryFilter === 'open'
+                        ? 'Buka tab Cari → Katalog Terbuka untuk menemukan lagu bebas unduh, lalu tekan Simpan Offline agar bisa diputar tanpa internet.'
+                        : 'Tambahkan lagu dari tab Cari atau tekan tombol hati pada lagu yang Anda sukai.'}
                   </p>
-                  {libraryFilter === 'local' && (
+                  {libraryFilter === 'local' ? (
                     <button
                       type="button"
                       onClick={() => fileInputRef.current?.click()}
@@ -1642,6 +2132,18 @@ export default function App() {
                     >
                       <FolderPlus size={16} />
                       Pilih File Audio
+                    </button>
+                  ) : (libraryFilter === 'offline' || libraryFilter === 'open') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearchMode('open');
+                        setActiveTab('search');
+                      }}
+                      className="mt-5 inline-flex h-11 items-center gap-2 rounded-xl bg-[#D4AF6A] px-5 text-sm font-semibold text-[#09090B] hover:bg-[#E5C78E]"
+                    >
+                      <Download size={16} />
+                      Cari Musik Offline
                     </button>
                   )}
                 </div>
@@ -1654,8 +2156,11 @@ export default function App() {
                       index={idx}
                       isActive={currentTrack?.id === track.id}
                       isPlaying={isPlaying}
+                      isDownloadingOffline={downloadingIds.has(track.id)}
                       onPlay={(t) => playTrack(t, libraryTracks)}
                       onToggleFavorite={handleToggleFavorite}
+                      onSaveOffline={handleSaveTrackOffline}
+                      onRemoveOffline={handleRemoveOfflineCache}
                       onAddToPlaylist={(t) => {
                         setPlaylistModalTrack(t);
                         setPlaylistModalOpen(true);
@@ -1688,7 +2193,7 @@ export default function App() {
               <EqualizerPanel
                 gains={eqState.gains}
                 presetId={eqState.presetId}
-                isLocalPlaying={currentTrack?.source === 'local' && isPlaying}
+                isLocalPlaying={isAudioElementTrack(currentTrack) && isPlaying}
                 onChangeBand={(idx, val) => {
                   setEqState((prev) => {
                     const next = [...prev.gains] as [number, number, number, number, number];
@@ -1814,6 +2319,7 @@ export default function App() {
         sleepRemainingSec={sleepRemainingSec}
         videoMode={videoMode}
         analyser={analyserNode}
+        isDownloadingOffline={Boolean(currentTrack && downloadingIds.has(currentTrack.id))}
         onClose={() => setNowPlayingOpen(false)}
         onTogglePlay={handleTogglePlay}
         onPrev={handlePrev}
@@ -1824,6 +2330,8 @@ export default function App() {
         onToggleShuffle={() => setShuffle((s) => !s)}
         onCycleRepeat={handleCycleRepeat}
         onToggleFavorite={handleToggleFavorite}
+        onSaveOffline={handleSaveTrackOffline}
+        onRemoveOffline={handleRemoveOfflineCache}
         onAddToPlaylist={(t) => {
           setPlaylistModalTrack(t);
           setPlaylistModalOpen(true);

@@ -48,6 +48,20 @@ export async function deleteAudioBlob(trackId: string): Promise<void> {
   });
 }
 
+export async function listCachedBlobIds(): Promise<string[]> {
+  try {
+    const db = await openDb();
+    return await new Promise<string[]>((resolve, reject) => {
+      const tx = db.transaction(STORE_BLOBS, 'readonly');
+      const req = tx.objectStore(STORE_BLOBS).getAllKeys();
+      req.onsuccess = () => resolve((req.result || []).map((k) => String(k)));
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    return [];
+  }
+}
+
 export async function getLocalStorageBytes(): Promise<number> {
   try {
     const db = await openDb();

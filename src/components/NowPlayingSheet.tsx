@@ -1,8 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  CheckCircle2,
   ChevronDown,
+  Download,
   Heart,
   ListMusic,
+  Loader2,
   Moon,
   Pause,
   Play,
@@ -18,6 +21,7 @@ import {
   Disc3,
 } from 'lucide-react';
 import type { RepeatMode, Track } from '../types/music';
+import { getTrackSourceLabel } from '../lib/openAudio';
 import { formatTime } from '../lib/youtube';
 import { ArtworkImage } from './ArtworkImage';
 
@@ -36,6 +40,7 @@ interface NowPlayingSheetProps {
   sleepRemainingSec: number | null;
   videoMode: boolean;
   analyser: AnalyserNode | null;
+  isDownloadingOffline?: boolean;
   onClose: () => void;
   onTogglePlay: () => void;
   onPrev: () => void;
@@ -47,6 +52,8 @@ interface NowPlayingSheetProps {
   onCycleRepeat: () => void;
   onToggleFavorite: (trackId: string) => void;
   onAddToPlaylist: (track: Track) => void;
+  onSaveOffline?: (track: Track) => void;
+  onRemoveOffline?: (trackId: string) => void;
   onToggleVideoMode: (enabled: boolean) => void;
   onSelectQueueTrack: (track: Track) => void;
   onOpenSleepSettings: () => void;
@@ -68,6 +75,7 @@ export const NowPlayingSheet: React.FC<NowPlayingSheetProps> = ({
   sleepRemainingSec,
   videoMode,
   analyser,
+  isDownloadingOffline = false,
   onClose,
   onTogglePlay,
   onPrev,
@@ -79,6 +87,8 @@ export const NowPlayingSheet: React.FC<NowPlayingSheetProps> = ({
   onCycleRepeat,
   onToggleFavorite,
   onAddToPlaylist,
+  onSaveOffline,
+  onRemoveOffline,
   onToggleVideoMode,
   onSelectQueueTrack,
   onOpenSleepSettings,
@@ -198,7 +208,7 @@ export const NowPlayingSheet: React.FC<NowPlayingSheetProps> = ({
 
         <div className="text-center min-w-0 px-3">
           <div className="text-xs font-medium text-[#9A9891] truncate">
-            {track.source === 'youtube' ? 'Sumber YouTube' : 'Musik Lokal'}
+            {track.source === 'youtube' ? 'Sumber YouTube' : getTrackSourceLabel(track)}
           </div>
         </div>
 
@@ -255,7 +265,7 @@ export const NowPlayingSheet: React.FC<NowPlayingSheetProps> = ({
                           {item.title}
                         </div>
                         <div className="truncate text-xs text-[#9A9891]">
-                          {item.artist} · {item.source === 'youtube' ? 'YouTube' : 'Lokal'}
+                          {item.artist} · {getTrackSourceLabel(item)}
                         </div>
                       </div>
                     </button>
@@ -339,6 +349,29 @@ export const NowPlayingSheet: React.FC<NowPlayingSheetProps> = ({
                     </p>
                   </div>
                   <div className="flex items-center shrink-0">
+                    {track.source === 'open' && track.allowOffline && (onSaveOffline || onRemoveOffline) && (
+                      <button
+                        type="button"
+                        disabled={isDownloadingOffline}
+                        onClick={() => {
+                          if (track.offlineCached) onRemoveOffline?.(track.id);
+                          else onSaveOffline?.(track);
+                        }}
+                        className={`flex h-11 w-11 items-center justify-center rounded-full hover:bg-white/[0.05] disabled:opacity-60 ${
+                          track.offlineCached ? 'text-[#E5C78E]' : 'text-[#9A9891] hover:text-[#E5C78E]'
+                        }`}
+                        aria-label={track.offlineCached ? 'Hapus simpanan offline' : 'Simpan offline'}
+                        title={track.offlineCached ? 'Tersimpan offline' : 'Simpan offline'}
+                      >
+                        {isDownloadingOffline ? (
+                          <Loader2 size={19} className="animate-spin text-[#E5C78E]" />
+                        ) : track.offlineCached ? (
+                          <CheckCircle2 size={20} />
+                        ) : (
+                          <Download size={20} />
+                        )}
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => onToggleFavorite(track.id)}
