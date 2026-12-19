@@ -44,6 +44,7 @@ import {
   saveStoredTracks,
   saveStoredVolume,
 } from './lib/audioDb';
+import { buildApiUrl } from './lib/api';
 import { HERO_BANNER_URL, STARTER_PLAYLISTS, STARTER_TRACKS } from './lib/curatedTracks';
 import { extractLocalAudioMetadata } from './lib/id3Parser';
 import { extractYouTubeId, formatTime, loadYouTubeIframeAPI } from './lib/youtube';
@@ -671,7 +672,7 @@ export default function App() {
 
     setIsImportingYt(true);
     try {
-      const res = await fetch(`/api/youtube/oembed?url=${encodeURIComponent(raw)}`);
+      const res = await fetch(buildApiUrl(`/api/youtube/oembed?url=${encodeURIComponent(raw)}`));
       const data = await res.json();
       if (!res.ok) {
         showToast(data.error || 'Gagal mengambil info video YouTube.');
@@ -710,7 +711,7 @@ export default function App() {
     setSearchError(null);
     setIsSearchingYt(true);
     try {
-      const res = await fetch(`/api/youtube/search?q=${encodeURIComponent(q)}`);
+      const res = await fetch(buildApiUrl(`/api/youtube/search?q=${encodeURIComponent(q)}`));
       const data = await res.json();
       if (!res.ok) {
         setSearchError(data.error || 'Pencarian YouTube tidak tersedia.');
